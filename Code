@@ -1,0 +1,234 @@
+#include <WiFi.h>
+#include <WebServer.h>
+#include <MQUnifiedsensor.h>
+#include "DHT.h"
+
+// --- Deep Sleep Timing Configuration ---
+#define TIME_TO_SLEEP  40ULL * 1000000ULL  // 40 seconds in microseconds
+#define TIME_TO_AWAKE  20000               // 20 seconds awake window in milliseconds
+
+// --- Credentials ---
+const char* ssid = "MOTO G 32";
+const char* password = "moto98761234";
+
+// --- Hardware Pins ---
+#define DHTPIN 18     
+#define DHTTYPE DHT22   
+#define MQ_PIN 34         
+#define BOARD "ESP-32"
+#define TYPE "MQ-135"     
+#define VOLT_RES 3.3      
+#define ADC_RES 12        
+#define RATIO_CLEAN_AIR 3.6 
+
+// Global Objects
+DHT dht(DHTPIN, DHTTYPE);
+MQUnifiedsensor MQ(BOARD, VOLT_RES, ADC_RES, MQ_PIN, TYPE);
+WebServer server(80);
+
+// Global Data Variables
+float dht_temp = 0.0;
+float dht_hum = 0.0;
+bool dht_success = false;
+
+// Gas tracking matrix variables
+float g_co2 = 0, g_co = 0, g_alcohol = 0, g_nh3 = 0, g_toluene = 0, g_acetone = 0;
+
+String localIPStr = "0.0.0.0";     
+unsigned long awakeStartTime = 0; 
+
+// RTC Memory retains baseline records across deep sleep iterations
+RTC_DATA_ATTR float cachedR0 = 0.0;
+RTC_DATA_ATTR int bootCount = 0;
+
+// Front-end Dashboard displaying streamlined sensor telemetry
+const char index_html[] PROGMEM = R"rawliteral(
+<!DOCTYPE HTML><html><head>
+  <title>Streamlined Gas Telemetry Monitor</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <style>
+    body { font-family: sans-serif; text-align: center; background: #0f172a; color: #f8fafc; padding: 15px; }
+    h2 { color: #38bdf8; margin-bottom: 5px; }
+    .grid { display: flex; flex-wrap: wrap; justify-content: center; gap: 10px; margin-top: 15px; }
+    .card { background: #1e293b; padding: 12px; border-radius: 12px; width: 150px; box-shadow: 0 4px 6px -1px rgba(0,0,0,0.1); border: 1px solid #334155; }
+    .val { font-size: 20px; font-weight: bold; color: #22c55e; margin-top: 6px; }
+    .lbl { font-size: 11px; color: #94a3b8; text-transform: uppercase; font-weight: bold; }
+    .ip-box { margin-top: 20px; font-size: 14px; color: #38bdf8; background: #1e293b; display: inline-block; padding: 8px 20px; border-radius: 20px; border: 1px solid #334155; }
+    .status-box { margin: 15px auto; padding: 10px; width: 280px; border-radius: 8px; font-weight: bold; font-size: 14px; }
+    .active-status { background: #14532d; color: #4ade80; border: 1px solid #22c55e; }
+    .sleep-status { background: #7f1d1d; color: #f87171; border: 1px solid #ef4444; }
+  </style>
+</head><body>
+  <h2>ESP32 Multi-Gas Monitor</h2>
+  
+  <div id="status_banner" class="status-box active-status">DEVICE STATUS: ACTIVE (<span id="timer_val">20</span>s left)</div>
+
+  <div class="grid">
+    <div class="card"><div class="lbl">Temp</div><div class="val"><span id="t">--</span> °C</div></div>
+    <div class="card"><div class="lbl">Humidity</div><div class="val"><span id="h">--</span> %</div></div>
+    
+    <!-- All Calculated Gases Output Elements -->
+    <div class="card"><div class="lbl">CO2 Gas</div><div class="val" style="color:#a855f7;"><span id="co2">--</span> PPM</div></div>
+    <div class="card"><div class="lbl">Carbon Monoxide</div><div class="val" style="color:#a855f7;"><span id="co">--</span> PPM</div></div>
+    <div class="card"><div class="lbl">Alcohol Fumes</div><div class="val" style="color:#a855f7;"><span id="alc">--</span> PPM</div></div>
+    <div class="card"><div class="lbl">Ammonia (NH3)</div><div class="val" style="color:#a855f7;"><span id="nh3">--</span> PPM</div></div>
+    <div class="card"><div class="lbl">Toluene</div><div class="val" style="color:#a855f7;"><span id="tol">--</span> PPM</div></div>
+    <div class="card"><div class="lbl">Acetone</div><div class="val" style="color:#a855f7;"><span id="ace">--</span> PPM</div></div>
+  </div>
+
+  <div class="ip-box">System Access Link: http://<span id="ip_val">0.0.0.0</span>/</div>
+
+  <script>
+    let secondsLeft = 20;
+    const countdownInterval = setInterval(() => {
+      secondsLeft--;
+      if(secondsLeft <= 0) {
+        clearInterval(countdownInterval);
+        document.getElementById('status_banner').className = "status-box sleep-status";
+        document.getElementById('status_banner').innerHTML = "DEVICE STATUS: ASLEEP";
+      } else {
+        document.getElementById('timer_val').innerText = secondsLeft;
+      }
+    }, 1000);
+
+    const dataFetchInterval = setInterval(() => {
+      fetch('/data').then(r => r.json()).then(data => {
+        document.getElementById('t').innerText = data.t;
+        document.getElementById('h').innerText = data.h;
+        document.getElementById('co2').innerText = data.co2;
+        document.getElementById('co').innerText = data.co;
+        document.getElementById('alc').innerText = data.alc;
+        document.getElementById('nh3').innerText = data.nh3;
+        document.getElementById('tol').innerText = data.tol;
+        document.getElementById('ace').innerText = data.ace;
+        document.getElementById('ip_val').innerText = data.ip;
+        secondsLeft = Math.round(20 - (data.uptime / 1000));
+      }).catch(err => {
+        clearInterval(dataFetchInterval);
+        document.getElementById('status_banner').className = "status-box sleep-status";
+        document.getElementById('status_banner').innerHTML = "DEVICE STATUS: ASLEEP (Disconnected)";
+      });
+    }, 800);
+  </script>
+</body></html>)rawliteral";
+
+void goToDeepSleep();
+
+void setup() {
+  Serial.begin(115200);
+  bootCount++;
+  dht.begin();
+  
+  analogSetAttenuation(ADC_11db); 
+  analogReadResolution(12);       
+  
+  MQ.init();
+  
+  if (cachedR0 == 0.0) {
+    Serial.print("First System Power Up: Executing Air Calibration... ");
+    float r0 = 0;
+    for(int i = 1; i<=10; i++) { 
+      MQ.update(); 
+      r0 += MQ.calibrate(RATIO_CLEAN_AIR); 
+      delay(200);
+    }
+    cachedR0 = r0 / 10.0;
+    Serial.println("Done!");
+  } else {
+    Serial.println("Woke From Low Power State: Reclaiming Baseline R0 Constant.");
+  }
+  MQ.setR0(cachedR0);
+
+  // 2. Wi-Fi Configuration
+  WiFi.disconnect(true);
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(ssid, password);
+  
+  Serial.print("Connecting to Wi-Fi");
+  unsigned long wifiTimeout = millis();
+  while (WiFi.status() != WL_CONNECTED) { 
+    delay(250); 
+    Serial.print("."); 
+    if (millis() - wifiTimeout > 8000) {
+      goToDeepSleep();
+    }
+  }
+  
+  localIPStr = WiFi.localIP().toString();
+  Serial.println("\nWiFi Connected! IP: " + localIPStr);
+
+  // 3. Web Server Response Endpoints
+  server.on("/", []() { server.send(200, "text/html", index_html); });
+  server.on("/data", []() {
+    String json = "{\"t\":" + (dht_success ? String(dht_temp,1) : "\"ERR\"") + 
+                  ",\"h\":" + (dht_success ? String(dht_hum,1) : "\"ERR\"") + 
+                  ",\"co\":" + String(g_co,2) + 
+                  ",\"co2\":" + String(g_co2,1) + 
+                  ",\"alc\":" + String(g_alcohol,2) + 
+                  ",\"nh3\":" + String(g_nh3,2) + 
+                  ",\"tol\":" + String(g_toluene,2) + 
+                  ",\"ace\":" + String(g_acetone,2) + 
+                  ",\"ip\":\"" + localIPStr + "\"," +
+                  "\"uptime\":" + String(millis() - awakeStartTime) + "}";
+    server.send(200, "application/json", json);
+  });
+  server.begin();
+
+  awakeStartTime = millis();
+}
+
+void loop() {
+  server.handleClient();
+  
+  static unsigned long lastUpdate = 0;
+  if (millis() - lastUpdate > 1000) {
+    // 1. Refresh internal raw readings, then sweep coefficients to calculate values
+    MQ.update();
+    
+    // CO2
+    MQ.setA(110.47); MQ.setB(-2.862); g_co2 = MQ.readSensor();
+    // Carbon Monoxide (CO)
+    MQ.setA(605.18); MQ.setB(-3.937); g_co = MQ.readSensor();
+    // Alcohol
+    MQ.setA(77.255); MQ.setB(-3.18); g_alcohol = MQ.readSensor();
+    // Ammonia (NH3)
+    MQ.setA(102.2 ); MQ.setB(-2.473); g_nh3 = MQ.readSensor();
+    // Toluene
+    MQ.setA(44.947); MQ.setB(-3.445); g_toluene = MQ.readSensor();
+    // Acetone
+    MQ.setA(34.668); MQ.setB(-3.369); g_acetone = MQ.readSensor();
+    
+    // DHT22 Read Operation
+    float readT = dht.readTemperature();
+    float readH = dht.readHumidity();
+    dht_success = (!isnan(readT) && !isnan(readH));
+    if (dht_success) {
+      dht_temp = readT;
+      dht_hum = readH;
+    }
+
+    // Cleaned Serial Log (No raw counts or voltage blocks printed)
+    Serial.printf("\n--- Telemetry Log [Boot:%d] ---\n", bootCount);
+    Serial.printf("Environment: Temp=%.1fC | Humidity=%.1f%%\n", dht_temp, dht_hum);
+    Serial.printf("Gases      : CO2=%.1f | CO=%.2f | Alcohol=%.2f | NH3=%.2f | Toluene=%.2f | Acetone=%.2f (PPM)\n", 
+                  g_co2, g_co, g_alcohol, g_nh3, g_toluene, g_acetone);
+                  
+    lastUpdate = millis();
+  }
+
+  if (millis() - awakeStartTime >= TIME_TO_AWAKE) {
+    goToDeepSleep();
+  }
+}
+
+void goToDeepSleep() {
+  Serial.println("\n==================================================");
+  Serial.printf("Device %s entering deep sleep now!\n", localIPStr.c_str());
+  Serial.println("==================================================\n");
+  
+  Serial.flush(); 
+  server.stop();
+  WiFi.disconnect(true);
+  esp_sleep_enable_timer_wakeup(TIME_TO_SLEEP);
+  esp_deep_sleep_start();
+}
